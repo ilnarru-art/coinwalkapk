@@ -164,22 +164,24 @@ jobs:
                   "historic" to "ruins", "historic" to "castle"
               )
 
+              /** Что сейчас делает загрузка (показывается в карточке сверху) */
+              @Volatile
+              var progress = ""
+
               // ---- загрузка (вызывать НЕ с главного потока) ----
 
-              fun fetch(lat: Double, lon: Double): List<Chest>? {
-                  val a = run(areaQuery(lat, lon, 0.03))
-                  val b = run(rareQuery(lat, lon, 0.15))
-                  if (a == null && b == null) return null
-                  val seen = HashSet<String>()
-                  return ((a ?: emptyList()) + (b ?: emptyList())).filter { seen.add(it.id) }
-              }
+              /** Парки, леса, дворы вокруг (≈3–5 км) */
+              fun fetchArea(lat: Double, lon: Double): List<Chest>? = run(areaQuery(lat, lon, 0.025))
+
+              /** Вершины, родники, водопады, смотровые (≈17 км) */
+              fun fetchRare(lat: Double, lon: Double): List<Chest>? = run(rareQuery(lat, lon, 0.15))
 
               private fun bbox(lat: Double, lon: Double, d: Double): String =
                   String.format(Locale.US, "(%.5f,%.5f,%.5f,%.5f)", lat - d, lon - d * 1.5, lat + d, lon + d * 1.5)
 
               private fun areaQuery(lat: Double, lon: Double, d: Double): String {
                   val b = bbox(lat, lon, d)
-                  val sb = StringBuilder("[out:json][timeout:25];(")
+                  val sb = StringBuilder("[out:json][timeout:40];(")
                   for ((k, v) in areaFilters) sb.append("way[\"$k\"=\"$v\"]$b;")
                   sb.append(");out center tags 400;")
                   return sb.toString()
@@ -196,47 +198,62 @@ jobs:
               private fun run(query: String): List<Chest>? {
                   val body = "data=" + URLEncoder.encode(query, "UTF-8")
                   val errs = ArrayList<String>()
-                  for (endpoint in endpoints) {
-                      val host = URL(endpoint).host
-                      var conn: HttpURLConnection? = null
-                      try {
-                          conn = URL(endpoint).openConnection() as HttpURLConnection
-                          conn.requestMethod = "POST"
-                          conn.connectTimeout = 15000
-                          conn.readTimeout = 40000
-                          conn.doOutput = true
-                          conn.setRequestProperty("User-Agent", USER_AGENT)
-                          conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
-                          conn.setRequestProperty("Accept", "*/*")
-                          conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-                          val code = conn.responseCode
-                          if (code != 200) {
-                              errs.add("$host HTTP $code")
-                              continue
+                  for (round in 0 until 2) {
+                      if (round > 0) {
+                          try {
+                              Thread.sleep(3000)
+                          } catch (e: InterruptedException) {
+                              // ничего
                           }
-                          val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                          val elements = try {
-                              JSONObject(text).optJSONArray("elements")
+                      }
+                      for (endpoint in endpoints) {
+                          val host = URL(endpoint).host
+                          progress = "(сервер $host)"
+                          var conn: HttpURLConnection? = null
+                          try {
+                              conn = URL(endpoint).openConnection() as HttpURLConnection
+                              conn.requestMethod = "POST"
+                              conn.connectTimeout = 8000
+                              conn.readTimeout = 45000
+                              conn.doOutput = true
+                              conn.setRequestProperty("User-Agent", USER_AGENT)
+                              conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                              conn.setRequestProperty("Accept", "*/*")
+                              conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                              val code = conn.responseCode
+                              if (code != 200) {
+                                  errs.add("$host HTTP $code")
+                                  continue
+                              }
+                              val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                              val json = try {
+                                  JSONObject(text)
+                              } catch (e: Exception) {
+                                  null
+                              }
+                              val elements = json?.optJSONArray("elements")
+                              val remark = json?.optString("remark") ?: ""
+                              if (elements == null || remark.contains("runtime error", ignoreCase = true)) {
+                                  errs.add(
+                                      "$host " + if (remark.isNotEmpty()) remark.take(60)
+                                      else "ответ: " + text.take(40).replace('\n', ' ')
+                                  )
+                                  continue
+                              }
+                              lastError = ""
+                              val out = ArrayList<Chest>()
+                              for (i in 0 until elements.length()) {
+                                  makeChest(elements.getJSONObject(i))?.let { out.add(it) }
+                              }
+                              return out
                           } catch (e: Exception) {
-                              null
+                              errs.add("$host ${e.javaClass.simpleName}")
+                          } finally {
+                              conn?.disconnect()
                           }
-                          if (elements == null) {
-                              errs.add("$host ответ: " + text.take(50).replace('\n', ' '))
-                              continue
-                          }
-                          lastError = ""
-                          val out = ArrayList<Chest>()
-                          for (i in 0 until elements.length()) {
-                              makeChest(elements.getJSONObject(i))?.let { out.add(it) }
-                          }
-                          return out
-                      } catch (e: Exception) {
-                          errs.add("$host ${e.javaClass.simpleName}")
-                      } finally {
-                          conn?.disconnect()
                       }
                   }
-                  lastError = errs.joinToString("; ")
+                  lastError = errs.takeLast(3).joinToString("; ")
                   return null
               }
 
@@ -549,23 +566,55 @@ jobs:
                   chestStatus = "Ищу места на OpenStreetMap…"
                   val lat = loc.latitude
                   val lon = loc.longitude
+                  // Запросы идут ПО ОЧЕРЕДИ: сервер Overpass не любит параллельные запросы с одного адреса
                   thread {
-                      val res = OSMChests.fetch(lat, lon)
+                      val area = try {
+                          OSMChests.fetchArea(lat, lon)
+                      } catch (e: Throwable) {
+                          OSMChests.lastError = e.javaClass.simpleName
+                          null
+                      }
+                      val areaErr = OSMChests.lastError
                       main.post {
+                          if (area != null) {
+                              addChests(area)
+                              chestStatus = "Рядом найдено: ${area.size}. Ищу дальние места…"
+                          }
+                          notifyChange()
+                      }
+                      val rare = try {
+                          OSMChests.fetchRare(lat, lon)
+                      } catch (e: Throwable) {
+                          OSMChests.lastError = e.javaClass.simpleName
+                          null
+                      }
+                      val rareErr = OSMChests.lastError
+                      main.post {
+                          if (rare != null) addChests(rare)
                           fetching = false
-                          if (res != null) {
-                              for (ch in res) known[ch.id] = ch
-                              OSMChests.saveCache(app, known.values)
+                          if (area != null && rare != null) {
                               lastFetchCenter = loc
-                              chestStatus = "Найдено мест: ${res.size}"
-                              location?.let { collectAndRefresh(it) }
+                              chestStatus = "Найдено мест: ${known.size}"
+                          } else if (area != null) {
+                              chestStatus = "Дальние места не загрузились ($rareErr). Повторю через минуту"
+                              main.postDelayed({ location?.let { requestChestsIfNeeded(it) } }, 60_000)
                           } else {
-                              chestStatus = "Не удалось загрузить сундуки (${OSMChests.lastError}). Повторю через 30 с"
+                              chestStatus = "Не удалось загрузить места рядом ($areaErr). Повторю через 30 с"
                               main.postDelayed({ location?.let { requestChestsIfNeeded(it) } }, 31_000)
                           }
                           notifyChange()
                       }
                   }
+              }
+
+              /** Текст для карточки: во время загрузки показывает, какой сервер опрашивается */
+              val chestStatusText: String
+                  get() = if (fetching && OSMChests.progress.isNotEmpty()) "$chestStatus ${OSMChests.progress}" else chestStatus
+
+              private fun addChests(list: List<Chest>) {
+                  for (ch in list) known[ch.id] = ch
+                  OSMChests.saveCache(app, known.values)
+                  location?.let { collectAndRefresh(it) }
               }
 
               private fun collectAndRefresh(loc: Location) {
@@ -1035,7 +1084,7 @@ jobs:
                   } else {
                       nearestText.text = if (permissionDenied) {
                           "Нужно разрешение на геопозицию. Включи его в настройках приложения."
-                      } else g.chestStatus
+                      } else g.chestStatusText
                       showButton.visibility = View.GONE
                   }
 

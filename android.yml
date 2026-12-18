@@ -1,0 +1,1219 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/android.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create Android project
+        run: |
+          mkdir -p android
+          cd android
+          cat > 'README.md' <<'COINWALK_EOF_0'
+          # CoinWalk (Android)
+
+          Ходи пешком — копи монеты. Едешь на транспорте — монеты тают. Сундуки лежат в реальных местах OpenStreetMap: подойди ближе чем на 30 м — и монеты твои.
+
+          Сборка APK: GitHub Actions (`.github/workflows/build.yml`) → Releases → `CoinWalk.apk`.
+
+          Правила: 10 шагов = +1 монета; на транспорте −1 монета за 100 м; радиус сбора 30 м.
+          Транспорт определяется по скорости GPS и отсутствию шагов (датчик шагов нужен для точности).
+          COINWALK_EOF_0
+          mkdir -p 'app'
+          cat > 'app/build.gradle.kts' <<'COINWALK_EOF_1'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.coinwalk"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.coinwalk"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("org.osmdroid:osmdroid-android:6.1.18")
+          }
+          COINWALK_EOF_1
+          mkdir -p 'app/src/main'
+          cat > 'app/src/main/AndroidManifest.xml' <<'COINWALK_EOF_2'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+              <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <uses-feature
+                  android:name="android.hardware.sensor.stepcounter"
+                  android:required="false" />
+              <uses-feature
+                  android:name="android.hardware.location.gps"
+                  android:required="false" />
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:label="CoinWalk"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop"
+                      android:configChanges="orientation|screenSize|keyboardHidden"
+                      android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".GameService"
+                      android:exported="false"
+                      android:foregroundServiceType="location" />
+              </application>
+          </manifest>
+          COINWALK_EOF_2
+          mkdir -p 'app/src/main/java/com/example/coinwalk'
+          cat > 'app/src/main/java/com/example/coinwalk/Chests.kt' <<'COINWALK_EOF_3'
+          package com.example.coinwalk
+
+          import android.content.Context
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.File
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.net.URLEncoder
+          import java.util.Locale
+
+          data class Chest(
+              val id: String,
+              val lat: Double,
+              val lon: Double,
+              val coins: Int,
+              val tier: Int,      // 0 — обычный, 1 — редкий, 2 — легендарный
+              val title: String
+          )
+
+          /**
+           * Сундуки строятся из реальных мест OpenStreetMap (через Overpass API).
+           * Чем труднодоступнее место, тем больше монет:
+           *   вершины, пещеры, водопады — легендарные,
+           *   леса, заповедники, родники, смотровые — редкие,
+           *   парки, площадки, жилые дворы — обычные.
+           */
+          object OSMChests {
+              private val endpoints = listOf(
+                  "https://overpass-api.de/api/interpreter",
+                  "https://overpass.kumi.systems/api/interpreter",
+                  "https://overpass.private.coffee/api/interpreter"
+              )
+
+              const val USER_AGENT = "CoinWalk/1.0 (+https://github.com/ilnarru-art/123)"
+
+              @Volatile
+              var lastError = ""
+
+              private val areaFilters = listOf(
+                  "leisure" to "park", "leisure" to "garden", "leisure" to "playground",
+                  "leisure" to "nature_reserve",
+                  "landuse" to "forest", "landuse" to "meadow", "landuse" to "cemetery",
+                  "landuse" to "allotments", "landuse" to "residential",
+                  "natural" to "wood", "natural" to "scrub", "natural" to "heath", "natural" to "beach"
+              )
+
+              private val rareFilters = listOf(
+                  "natural" to "peak", "natural" to "cave_entrance", "natural" to "waterfall",
+                  "natural" to "spring", "tourism" to "viewpoint",
+                  "historic" to "ruins", "historic" to "castle"
+              )
+
+              // ---- загрузка (вызывать НЕ с главного потока) ----
+
+              fun fetch(lat: Double, lon: Double): List<Chest>? {
+                  val a = run(areaQuery(lat, lon, 0.03))
+                  val b = run(rareQuery(lat, lon, 0.15))
+                  if (a == null && b == null) return null
+                  val seen = HashSet<String>()
+                  return ((a ?: emptyList()) + (b ?: emptyList())).filter { seen.add(it.id) }
+              }
+
+              private fun bbox(lat: Double, lon: Double, d: Double): String =
+                  String.format(Locale.US, "(%.5f,%.5f,%.5f,%.5f)", lat - d, lon - d * 1.5, lat + d, lon + d * 1.5)
+
+              private fun areaQuery(lat: Double, lon: Double, d: Double): String {
+                  val b = bbox(lat, lon, d)
+                  val sb = StringBuilder("[out:json][timeout:25];(")
+                  for ((k, v) in areaFilters) sb.append("way[\"$k\"=\"$v\"]$b;")
+                  sb.append(");out center tags 400;")
+                  return sb.toString()
+              }
+
+              private fun rareQuery(lat: Double, lon: Double, d: Double): String {
+                  val b = bbox(lat, lon, d)
+                  val sb = StringBuilder("[out:json][timeout:25];(")
+                  for ((k, v) in rareFilters) sb.append("node[\"$k\"=\"$v\"]$b;")
+                  sb.append(");out body 300;")
+                  return sb.toString()
+              }
+
+              private fun run(query: String): List<Chest>? {
+                  val body = "data=" + URLEncoder.encode(query, "UTF-8")
+                  val errs = ArrayList<String>()
+                  for (endpoint in endpoints) {
+                      val host = URL(endpoint).host
+                      var conn: HttpURLConnection? = null
+                      try {
+                          conn = URL(endpoint).openConnection() as HttpURLConnection
+                          conn.requestMethod = "POST"
+                          conn.connectTimeout = 15000
+                          conn.readTimeout = 40000
+                          conn.doOutput = true
+                          conn.setRequestProperty("User-Agent", USER_AGENT)
+                          conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                          conn.setRequestProperty("Accept", "*/*")
+                          conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                          val code = conn.responseCode
+                          if (code != 200) {
+                              errs.add("$host HTTP $code")
+                              continue
+                          }
+                          val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                          val elements = try {
+                              JSONObject(text).optJSONArray("elements")
+                          } catch (e: Exception) {
+                              null
+                          }
+                          if (elements == null) {
+                              errs.add("$host ответ: " + text.take(50).replace('\n', ' '))
+                              continue
+                          }
+                          lastError = ""
+                          val out = ArrayList<Chest>()
+                          for (i in 0 until elements.length()) {
+                              makeChest(elements.getJSONObject(i))?.let { out.add(it) }
+                          }
+                          return out
+                      } catch (e: Exception) {
+                          errs.add("$host ${e.javaClass.simpleName}")
+                      } finally {
+                          conn?.disconnect()
+                      }
+                  }
+                  lastError = errs.joinToString("; ")
+                  return null
+              }
+
+              // ---- превращаем объект OSM в сундук ----
+
+              private fun makeChest(e: JSONObject): Chest? {
+                  val tagsJson = e.optJSONObject("tags") ?: return null
+                  val tags = HashMap<String, String>()
+                  for (k in tagsJson.keys()) tags[k] = tagsJson.optString(k)
+                  val kind = classify(tags) ?: return null
+
+                  val lat: Double
+                  val lon: Double
+                  if (e.has("lat") && e.has("lon")) {
+                      lat = e.getDouble("lat"); lon = e.getDouble("lon")
+                  } else {
+                      val c = e.optJSONObject("center") ?: return null
+                      lat = c.getDouble("lat"); lon = c.getDouble("lon")
+                  }
+                  val id = "osm_${e.optString("type")}_${e.optLong("id")}"
+                  val u = ((id.hashCode().toLong() and 0x7fffffffL) % 1000L) / 1000.0
+                  val coins = maxOf(5, (kind.second * (0.8 + 0.4 * u)).toInt())
+                  val title = tags["name"] ?: kind.third
+                  return Chest(id, lat, lon, coins, kind.first, title)
+              }
+
+              /** tier, базовые монеты, название */
+              private fun classify(t: Map<String, String>): Triple<Int, Int, String>? {
+                  when (t["natural"]) {
+                      "peak" -> {
+                          val ele = t["ele"]?.toDoubleOrNull() ?: 0.0
+                          return Triple(2, minOf(2000, 700 + (ele / 2).toInt()), "Вершина")
+                      }
+                      "cave_entrance" -> return Triple(2, 900, "Пещера")
+                      "waterfall" -> return Triple(2, 800, "Водопад")
+                      "spring" -> return Triple(1, 250, "Родник")
+                      "wood", "scrub", "heath", "beach" -> return Triple(1, 120, "Дикое место")
+                  }
+                  if (t["tourism"] == "viewpoint") return Triple(1, 250, "Смотровая")
+                  if (t["historic"] == "ruins" || t["historic"] == "castle") return Triple(1, 250, "Старые руины")
+                  when (t["leisure"]) {
+                      "nature_reserve" -> return Triple(1, 150, "Заповедник")
+                      "park", "garden" -> return Triple(0, 40, "Парк")
+                      "playground" -> return Triple(0, 25, "Детская площадка")
+                  }
+                  return when (t["landuse"]) {
+                      "forest" -> Triple(1, 120, "Лес")
+                      "meadow", "allotments" -> Triple(0, 40, "Луг")
+                      "cemetery" -> Triple(0, 40, "Тихий уголок")
+                      "residential" -> Triple(0, 20, "Двор")
+                      else -> null
+                  }
+              }
+
+              // ---- кэш на диске (чтобы сундуки были видны без сети) ----
+
+              private fun cacheFile(ctx: Context) = File(ctx.filesDir, "chests.json")
+
+              fun loadCache(ctx: Context): Map<String, Chest> {
+                  return try {
+                      val f = cacheFile(ctx)
+                      if (!f.exists()) return emptyMap()
+                      val arr = JSONArray(f.readText())
+                      val map = HashMap<String, Chest>()
+                      for (i in 0 until arr.length()) {
+                          val o = arr.getJSONObject(i)
+                          val c = Chest(
+                              o.getString("id"), o.getDouble("lat"), o.getDouble("lon"),
+                              o.getInt("coins"), o.getInt("tier"), o.getString("title")
+                          )
+                          map[c.id] = c
+                      }
+                      map
+                  } catch (e: Exception) {
+                      emptyMap()
+                  }
+              }
+
+              fun saveCache(ctx: Context, chests: Collection<Chest>) {
+                  try {
+                      val arr = JSONArray()
+                      for (c in chests) {
+                          arr.put(
+                              JSONObject()
+                                  .put("id", c.id).put("lat", c.lat).put("lon", c.lon)
+                                  .put("coins", c.coins).put("tier", c.tier).put("title", c.title)
+                          )
+                      }
+                      cacheFile(ctx).writeText(arr.toString())
+                  } catch (e: Exception) {
+                      // кэш необязателен
+                  }
+              }
+          }
+          COINWALK_EOF_3
+          mkdir -p 'app/src/main/java/com/example/coinwalk'
+          cat > 'app/src/main/java/com/example/coinwalk/Game.kt' <<'COINWALK_EOF_4'
+          package com.example.coinwalk
+
+          import android.content.Context
+          import android.hardware.Sensor
+          import android.hardware.SensorEvent
+          import android.hardware.SensorEventListener
+          import android.hardware.SensorManager
+          import android.location.Location
+          import android.location.LocationListener
+          import android.location.LocationManager
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import kotlin.concurrent.thread
+          import kotlin.math.abs
+          import kotlin.math.atan2
+          import kotlin.math.cos
+          import kotlin.math.max
+          import kotlin.math.sin
+
+          /** Вся игровая логика. Всё работает в главном потоке. */
+          object Game {
+              // Настройки экономики
+              const val STEPS_PER_COIN = 10.0         // 10 шагов = 1 монета
+              const val METERS_PER_COIN_LOST = 100.0  // 100 м на транспорте = -1 монета
+              const val COLLECT_RADIUS = 30.0         // метров
+              private const val DRIVING_STALE_MS = 20_000L
+
+              var onChange: (() -> Unit)? = null
+
+              var coinsExact = 0.0
+                  private set
+              val coins: Int get() = coinsExact.toInt()
+              var totalSteps = 0
+                  private set
+              var location: Location? = null
+                  private set
+              var nearby: List<Chest> = emptyList()
+                  private set
+              var nearbyVersion = 0
+                  private set
+              var nearest: Chest? = null
+                  private set
+              var nearestDistance = 0.0
+                  private set
+              var nearestDirection = ""
+                  private set
+              var chestStatus = "Жду геопозицию…"
+                  private set
+              var collectedCount = 0
+                  private set
+              var banner: String? = null
+                  private set
+              var bannerTime = 0L
+                  private set
+
+              private lateinit var app: Context
+              private var inited = false
+              private var started = false
+              private val main = Handler(Looper.getMainLooper())
+
+              private val collected = HashSet<String>()
+              private val known = HashMap<String, Chest>()
+              private var nearbyIds: Set<String> = emptySet()
+
+              private var drivingFlag = false
+              private var hasStepSensor = false
+              private var lastStepCount = -1f
+              private var lastStepTime = 0L
+              private var lastLocTime = 0L
+              private var lastLocation: Location? = null
+              private var lastFetchCenter: Location? = null
+              private var lastAttempt = 0L
+              private var fetching = false
+
+              private fun prefs() = app.getSharedPreferences("coinwalk", Context.MODE_PRIVATE)
+
+              fun init(ctx: Context) {
+                  if (inited) return
+                  inited = true
+                  app = ctx.applicationContext
+                  val p = prefs()
+                  coinsExact = Double.fromBits(p.getLong("coins", 0.0.toBits()))
+                  totalSteps = p.getInt("steps", 0)
+                  collected.addAll(p.getStringSet("collected", emptySet()) ?: emptySet())
+                  collectedCount = collected.size
+                  known.putAll(OSMChests.loadCache(app))
+              }
+
+              fun start(ctx: Context) {
+                  init(ctx)
+                  if (started) return
+                  started = true
+                  startLocation()
+                  startSteps()
+                  notifyChange()
+              }
+
+              // ---------- состояние активности ----------
+
+              fun isDriving(): Boolean =
+                  drivingFlag && System.currentTimeMillis() - lastLocTime < DRIVING_STALE_MS
+
+              fun activityText(): String {
+                  if (isDriving()) return "Едешь на транспорте"
+                  if (lastStepTime > 0 && System.currentTimeMillis() - lastStepTime < 5000) return "Идёшь пешком"
+                  return "Стоишь"
+              }
+
+              // ---------- геопозиция ----------
+
+              private val locationListener = object : LocationListener {
+                  override fun onLocationChanged(location: Location) {
+                      handle(location)
+                  }
+
+                  override fun onProviderEnabled(provider: String) {}
+                  override fun onProviderDisabled(provider: String) {}
+
+                  @Deprecated("Deprecated in Java")
+                  override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+              }
+
+              private fun startLocation() {
+                  val lm = app.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+                  try {
+                      for (prov in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
+                          if (lm.isProviderEnabled(prov)) {
+                              lm.requestLocationUpdates(prov, 2000L, 5f, locationListener, Looper.getMainLooper())
+                          }
+                      }
+                      lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)?.let { handle(it) }
+                  } catch (e: SecurityException) {
+                      chestStatus = "Нет разрешения на геопозицию"
+                  } catch (e: Exception) {
+                      chestStatus = "Геопозиция недоступна"
+                  }
+              }
+
+              private fun handle(loc: Location) {
+                  if (!loc.hasAccuracy() || loc.accuracy > 35f) return
+                  val now = System.currentTimeMillis()
+                  val prev = lastLocation
+                  val speed = if (loc.hasSpeed()) loc.speed.toDouble() else 0.0
+                  val sinceStep = now - lastStepTime
+
+                  // Едем или идём: быстро — точно транспорт; средне и без шагов — тоже транспорт
+                  drivingFlag = if (hasStepSensor) {
+                      speed > 8.0 || (speed > 3.5 && sinceStep > 10_000)
+                  } else {
+                      speed > 5.0
+                  }
+                  lastLocTime = now
+
+                  // Списание монет за поездку
+                  if (drivingFlag && prev != null) {
+                      val d = loc.distanceTo(prev).toDouble()
+                      if (d > 0 && d < 2000) {
+                          coinsExact = max(0.0, coinsExact - d / METERS_PER_COIN_LOST)
+                      }
+                  }
+                  lastLocation = loc
+                  location = loc
+
+                  requestChestsIfNeeded(loc)
+                  collectAndRefresh(loc)
+                  save()
+                  notifyChange()
+              }
+
+              // ---------- шагомер ----------
+
+              private val stepListener = object : SensorEventListener {
+                  override fun onSensorChanged(event: SensorEvent) {
+                      val v = event.values[0]
+                      if (lastStepCount < 0f) {
+                          lastStepCount = v
+                          return
+                      }
+                      val delta = (v - lastStepCount).toInt()
+                      lastStepCount = v
+                      if (delta <= 0 || delta > 500) return
+                      lastStepTime = System.currentTimeMillis()
+                      if (isDriving()) return
+                      totalSteps += delta
+                      coinsExact += delta / STEPS_PER_COIN
+                      save()
+                      notifyChange()
+                  }
+
+                  override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+              }
+
+              private fun startSteps() {
+                  try {
+                      val sm = app.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+                      val sensor = sm.getDefaultSensor(Sensor.TYPE_STEP_COUNTER) ?: return
+                      hasStepSensor = sm.registerListener(stepListener, sensor, SensorManager.SENSOR_DELAY_NORMAL)
+                  } catch (e: Exception) {
+                      hasStepSensor = false
+                  }
+              }
+
+              // ---------- сундуки (OpenStreetMap) ----------
+
+              private fun requestChestsIfNeeded(loc: Location) {
+                  val c = lastFetchCenter
+                  if (c != null && loc.distanceTo(c) < 1000f) return
+                  val now = System.currentTimeMillis()
+                  if (fetching || now - lastAttempt < 30_000) return
+                  fetching = true
+                  lastAttempt = now
+                  chestStatus = "Ищу места на OpenStreetMap…"
+                  val lat = loc.latitude
+                  val lon = loc.longitude
+                  thread {
+                      val res = OSMChests.fetch(lat, lon)
+                      main.post {
+                          fetching = false
+                          if (res != null) {
+                              for (ch in res) known[ch.id] = ch
+                              OSMChests.saveCache(app, known.values)
+                              lastFetchCenter = loc
+                              chestStatus = "Найдено мест: ${res.size}"
+                              location?.let { collectAndRefresh(it) }
+                          } else {
+                              chestStatus = "Не удалось загрузить сундуки (${OSMChests.lastError}). Повторю через 30 с"
+                              main.postDelayed({ location?.let { requestChestsIfNeeded(it) } }, 31_000)
+                          }
+                          notifyChange()
+                      }
+                  }
+              }
+
+              private fun collectAndRefresh(loc: Location) {
+                  val visible = ArrayList<Pair<Chest, Double>>()
+                  val res = FloatArray(1)
+                  val now = System.currentTimeMillis()
+                  for (ch in known.values) {
+                      if (ch.id in collected) continue
+                      if (abs(ch.lat - loc.latitude) > 0.2) continue
+                      Location.distanceBetween(loc.latitude, loc.longitude, ch.lat, ch.lon, res)
+                      val d = res[0].toDouble()
+                      if (d <= COLLECT_RADIUS) {
+                          collected.add(ch.id)
+                          coinsExact += ch.coins
+                          banner = "🧰 ${ch.title}: +${ch.coins} монет"
+                          bannerTime = now
+                      } else if (d < 20_000) {
+                          visible.add(ch to d)
+                      }
+                  }
+                  collectedCount = collected.size
+
+                  val sorted = visible.sortedBy { it.second }.take(300)
+                  val ids = sorted.map { it.first.id }.toSet()
+                  if (ids != nearbyIds) {
+                      nearbyIds = ids
+                      nearby = sorted.map { it.first }
+                      nearbyVersion++
+                  }
+
+                  val best = sorted.firstOrNull()
+                  if (best != null) {
+                      nearest = best.first
+                      nearestDistance = best.second
+                      nearestDirection = directionName(
+                          bearing(loc.latitude, loc.longitude, best.first.lat, best.first.lon)
+                      )
+                  } else {
+                      nearest = null
+                  }
+              }
+
+              private fun bearing(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+                  val p1 = Math.toRadians(lat1)
+                  val p2 = Math.toRadians(lat2)
+                  val dl = Math.toRadians(lon2 - lon1)
+                  val y = sin(dl) * cos(p2)
+                  val x = cos(p1) * sin(p2) - sin(p1) * cos(p2) * cos(dl)
+                  return (Math.toDegrees(atan2(y, x)) + 360.0) % 360.0
+              }
+
+              private fun directionName(bearing: Double): String {
+                  val names = listOf(
+                      "на север", "на северо-восток", "на восток", "на юго-восток",
+                      "на юг", "на юго-запад", "на запад", "на северо-запад"
+                  )
+                  return names[((bearing + 22.5) / 45.0).toInt() % 8]
+              }
+
+              // ---------- сохранение ----------
+
+              private fun save() {
+                  prefs().edit()
+                      .putLong("coins", coinsExact.toBits())
+                      .putInt("steps", totalSteps)
+                      .putStringSet("collected", HashSet(collected))
+                      .apply()
+              }
+
+              private fun notifyChange() {
+                  onChange?.invoke()
+              }
+          }
+          COINWALK_EOF_4
+          mkdir -p 'app/src/main/java/com/example/coinwalk'
+          cat > 'app/src/main/java/com/example/coinwalk/GameService.kt' <<'COINWALK_EOF_5'
+          package com.example.coinwalk
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.Build
+          import android.os.IBinder
+
+          /** Держит игру живой в фоне: считает шаги и ищет сундуки при выключенном экране. */
+          class GameService : Service() {
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL, "CoinWalk", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val open = PendingIntent.getActivity(
+                      this, 0, Intent(this, MainActivity::class.java),
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                  )
+                  val notif = Notification.Builder(this, CHANNEL)
+                      .setContentTitle("CoinWalk")
+                      .setContentText("Считаю шаги и ищу сундуки")
+                      .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+                      .setContentIntent(open)
+                      .setOngoing(true)
+                      .build()
+
+                  try {
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+                      } else {
+                          startForeground(1, notif)
+                      }
+                      Game.start(applicationContext)
+                  } catch (e: Exception) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  return START_STICKY
+              }
+
+              companion object {
+                  private const val CHANNEL = "game"
+              }
+          }
+          COINWALK_EOF_5
+          mkdir -p 'app/src/main/java/com/example/coinwalk'
+          cat > 'app/src/main/java/com/example/coinwalk/MainActivity.kt' <<'COINWALK_EOF_6'
+          package com.example.coinwalk
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.drawable.BitmapDrawable
+          import android.graphics.drawable.Drawable
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import org.osmdroid.config.Configuration
+          import org.osmdroid.tileprovider.tilesource.TileSourceFactory
+          import org.osmdroid.util.BoundingBox
+          import org.osmdroid.util.GeoPoint
+          import org.osmdroid.views.CustomZoomButtonsController
+          import org.osmdroid.views.MapView
+          import org.osmdroid.views.overlay.Marker
+          import org.osmdroid.views.overlay.Polygon
+          import java.io.File
+          import java.util.Locale
+
+          class MainActivity : Activity() {
+
+              private lateinit var map: MapView
+              private lateinit var coinsText: TextView
+              private lateinit var stepsText: TextView
+              private lateinit var collectedText: TextView
+              private lateinit var activityTextView: TextView
+              private lateinit var ruleText: TextView
+              private lateinit var nearestText: TextView
+              private lateinit var showButton: Button
+              private lateinit var bannerText: TextView
+
+              private lateinit var meMarker: Marker
+              private lateinit var circle: Polygon
+              private val chestMarkers = HashMap<String, Marker>()
+              private val icons = arrayOfNulls<Drawable>(3)
+
+              private val ui = Handler(Looper.getMainLooper())
+              private val tick = object : Runnable {
+                  override fun run() {
+                      render()
+                      ui.postDelayed(this, 1000)
+                  }
+              }
+
+              private var following = true
+              private var didCenter = false
+              private var shownVersion = -1
+              private var shownLocTime = 0L
+              private var permissionDenied = false
+
+              // ---------------------------------------------------------------- lifecycle
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val cfg = Configuration.getInstance()
+                  cfg.load(applicationContext, getSharedPreferences("osm", MODE_PRIVATE))
+                  cfg.userAgentValue = OSMChests.USER_AGENT
+                  val base = File(cacheDir, "osmdroid")
+                  cfg.osmdroidBasePath = base
+                  cfg.osmdroidTileCache = File(base, "tiles")
+
+                  Game.init(applicationContext)
+                  buildUi()
+                  ensurePermissions()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  map.onResume()
+                  Game.onChange = { render() }
+                  ui.post(tick)
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  map.onPause()
+                  Game.onChange = null
+                  ui.removeCallbacks(tick)
+              }
+
+              // ---------------------------------------------------------------- permissions
+
+              private fun ensurePermissions() {
+                  val need = ArrayList<String>()
+                  need.add(Manifest.permission.ACCESS_FINE_LOCATION)
+                  need.add(Manifest.permission.ACCESS_COARSE_LOCATION)
+                  if (Build.VERSION.SDK_INT >= 29) need.add(Manifest.permission.ACTIVITY_RECOGNITION)
+                  if (Build.VERSION.SDK_INT >= 33) need.add(Manifest.permission.POST_NOTIFICATIONS)
+                  val missing = need.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+                  if (missing.isEmpty()) startGame() else requestPermissions(missing.toTypedArray(), 1)
+              }
+
+              override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
+                  super.onRequestPermissionsResult(code, perms, results)
+                  if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                      permissionDenied = false
+                      startGame()
+                  } else {
+                      permissionDenied = true
+                      render()
+                  }
+              }
+
+              private fun startGame() {
+                  try {
+                      startForegroundService(Intent(this, GameService::class.java))
+                  } catch (e: Exception) {
+                      Game.start(applicationContext)
+                  }
+              }
+
+              // ---------------------------------------------------------------- UI
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun label(size: Float, color: Int = Color.WHITE, bold: Boolean = false): TextView =
+                  TextView(this).apply {
+                      textSize = size
+                      setTextColor(color)
+                      if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
+                  }
+
+              private fun buildUi() {
+                  val root = FrameLayout(this)
+
+                  // карта
+                  map = MapView(this).apply {
+                      setTileSource(TileSourceFactory.MAPNIK)
+                      setMultiTouchControls(true)
+                      zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
+                      controller.setZoom(16.0)
+                      setOnTouchListener { _, ev ->
+                          if (ev.action == MotionEvent.ACTION_MOVE) following = false
+                          false
+                      }
+                  }
+                  root.addView(map, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+                  circle = Polygon(map).apply {
+                      fillPaint.color = 0x40FFD400
+                      outlinePaint.color = Color.rgb(255, 200, 0)
+                      outlinePaint.strokeWidth = 3f
+                  }
+                  map.overlays.add(circle)
+
+                  meMarker = Marker(map).apply {
+                      icon = meIcon()
+                      setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                      setOnMarkerClickListener { _, _ -> true }
+                  }
+                  map.overlays.add(meMarker)
+
+                  // карточка сверху
+                  val card = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(14), dp(10), dp(14), dp(12))
+                      background = GradientDrawable().apply {
+                          setColor(0xE61A2230.toInt())
+                          cornerRadius = dp(18).toFloat()
+                      }
+                  }
+
+                  val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  coinsText = label(30f, Color.rgb(255, 212, 59), true)
+                  row1.addView(coinsText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  val right = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.END
+                  }
+                  stepsText = label(13f)
+                  collectedText = label(13f)
+                  right.addView(stepsText)
+                  right.addView(collectedText)
+                  row1.addView(right)
+                  card.addView(row1)
+
+                  val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  activityTextView = label(13f, Color.WHITE, true)
+                  ruleText = label(13f, Color.GREEN, true)
+                  row2.addView(activityTextView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  row2.addView(ruleText)
+                  card.addView(row2)
+
+                  val divider = View(this).apply { setBackgroundColor(0x33FFFFFF) }
+                  card.addView(divider, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                      topMargin = dp(8); bottomMargin = dp(8)
+                  })
+
+                  val row3 = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  nearestText = label(13f)
+                  row3.addView(nearestText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  showButton = Button(this).apply {
+                      text = "Показать"
+                      isAllCaps = false
+                      setOnClickListener { focusNearest() }
+                  }
+                  row3.addView(showButton)
+                  card.addView(row3)
+
+                  bannerText = label(16f, Color.BLACK, true).apply {
+                      gravity = Gravity.CENTER
+                      setPadding(dp(16), dp(8), dp(16), dp(8))
+                      background = GradientDrawable().apply {
+                          setColor(Color.rgb(255, 212, 59))
+                          cornerRadius = dp(24).toFloat()
+                      }
+                      visibility = View.GONE
+                  }
+
+                  val top = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  top.addView(card)
+                  top.addView(bannerText, LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                  ).apply { topMargin = dp(8); gravity = Gravity.CENTER_HORIZONTAL })
+                  root.addView(top, FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                  ).apply { setMargins(dp(12), dp(12), dp(12), 0) })
+
+                  // копирайт OSM (обязателен)
+                  val attribution = label(11f, Color.BLACK).apply {
+                      text = "© OpenStreetMap contributors"
+                      setPadding(dp(8), dp(3), dp(8), dp(3))
+                      background = GradientDrawable().apply {
+                          setColor(0xCCFFFFFF.toInt())
+                          cornerRadius = dp(10).toFloat()
+                      }
+                  }
+                  root.addView(attribution, FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                  ).apply { gravity = Gravity.BOTTOM or Gravity.START; setMargins(dp(12), 0, 0, dp(12)) })
+
+                  // кнопка «к моей позиции»
+                  val locate = Button(this).apply {
+                      text = "◎"
+                      textSize = 20f
+                      setOnClickListener {
+                          following = true
+                          Game.location?.let { map.controller.animateTo(GeoPoint(it.latitude, it.longitude)) }
+                      }
+                  }
+                  root.addView(locate, FrameLayout.LayoutParams(dp(56), dp(56)).apply {
+                      gravity = Gravity.BOTTOM or Gravity.END
+                      setMargins(0, 0, dp(12), dp(12))
+                  })
+
+                  setContentView(root)
+              }
+
+              private fun meIcon(): Drawable {
+                  val size = dp(22)
+                  val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+                  val c = Canvas(bmp)
+                  val p = Paint(Paint.ANTI_ALIAS_FLAG)
+                  p.color = Color.WHITE
+                  c.drawCircle(size / 2f, size / 2f, size / 2f, p)
+                  p.color = Color.rgb(10, 132, 255)
+                  c.drawCircle(size / 2f, size / 2f, size / 2f - dp(3), p)
+                  return BitmapDrawable(resources, bmp)
+              }
+
+              private fun chestIcon(tier: Int): Drawable {
+                  icons[tier]?.let { return it }
+                  val size = dp(40)
+                  val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+                  val c = Canvas(bmp)
+                  val p = Paint(Paint.ANTI_ALIAS_FLAG)
+                  val colors = intArrayOf(0xFFF28C1B.toInt(), 0xFF9B4DE0.toInt(), 0xFFE03A3A.toInt())
+                  p.color = colors[tier]
+                  c.drawCircle(size / 2f, size / 2f, size / 2f - dp(2), p)
+                  p.style = Paint.Style.STROKE
+                  p.color = Color.WHITE
+                  p.strokeWidth = dp(2).toFloat()
+                  c.drawCircle(size / 2f, size / 2f, size / 2f - dp(2), p)
+                  p.style = Paint.Style.FILL
+                  p.textSize = size * 0.5f
+                  p.textAlign = Paint.Align.CENTER
+                  val y = size / 2f - (p.descent() + p.ascent()) / 2f
+                  c.drawText(if (tier == 2) "👑" else "🧰", size / 2f, y, p)
+                  val d = BitmapDrawable(resources, bmp)
+                  icons[tier] = d
+                  return d
+              }
+
+              // ---------------------------------------------------------------- render
+
+              private fun formatDistance(m: Double): String =
+                  if (m >= 1000) String.format(Locale.US, "%.1f км", m / 1000) else "${m.toInt()} м"
+
+              private fun render() {
+                  val g = Game
+
+                  coinsText.text = "💰 ${g.coins}"
+                  stepsText.text = "👣 ${g.totalSteps} шагов"
+                  collectedText.text = "🧰 собрано: ${g.collectedCount}"
+                  activityTextView.text = g.activityText()
+                  if (g.isDriving()) {
+                      ruleText.text = "−1 монета / 100 м"
+                      ruleText.setTextColor(Color.rgb(255, 90, 90))
+                  } else {
+                      ruleText.text = "+1 монета / 10 шагов"
+                      ruleText.setTextColor(Color.rgb(80, 230, 120))
+                  }
+
+                  val n = g.nearest
+                  if (n != null) {
+                      nearestText.text = "📍 ${n.title} · ${n.coins} монет\n" +
+                          "${formatDistance(g.nearestDistance)} ${g.nearestDirection}"
+                      showButton.visibility = View.VISIBLE
+                  } else {
+                      nearestText.text = if (permissionDenied) {
+                          "Нужно разрешение на геопозицию. Включи его в настройках приложения."
+                      } else g.chestStatus
+                      showButton.visibility = View.GONE
+                  }
+
+                  val b = g.banner
+                  if (b != null && System.currentTimeMillis() - g.bannerTime < 3500) {
+                      bannerText.text = b
+                      bannerText.visibility = View.VISIBLE
+                  } else {
+                      bannerText.visibility = View.GONE
+                  }
+
+                  updateMap()
+              }
+
+              private fun updateMap() {
+                  val g = Game
+                  var changed = false
+
+                  val loc = g.location
+                  if (loc != null && loc.time != shownLocTime) {
+                      shownLocTime = loc.time
+                      val pt = GeoPoint(loc.latitude, loc.longitude)
+                      meMarker.position = pt
+                      circle.points = Polygon.pointsAsCircle(pt, Game.COLLECT_RADIUS)
+                      if (!didCenter) {
+                          didCenter = true
+                          map.controller.setZoom(17.0)
+                          map.controller.setCenter(pt)
+                      } else if (following) {
+                          map.controller.animateTo(pt)
+                      }
+                      changed = true
+                  }
+
+                  if (g.nearbyVersion != shownVersion) {
+                      shownVersion = g.nearbyVersion
+                      val wanted = g.nearby.associateBy { it.id }
+                      val iter = chestMarkers.entries.iterator()
+                      while (iter.hasNext()) {
+                          val e = iter.next()
+                          if (!wanted.containsKey(e.key)) {
+                              map.overlays.remove(e.value)
+                              iter.remove()
+                          }
+                      }
+                      for ((id, chest) in wanted) {
+                          if (chestMarkers.containsKey(id)) continue
+                          val m = Marker(map).apply {
+                              position = GeoPoint(chest.lat, chest.lon)
+                              icon = chestIcon(chest.tier)
+                              title = chest.title
+                              snippet = "${chest.coins} монет"
+                              setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                          }
+                          chestMarkers[id] = m
+                          map.overlays.add(m)
+                      }
+                      // маркер игрока всегда поверх сундуков
+                      map.overlays.remove(meMarker)
+                      map.overlays.add(meMarker)
+                      changed = true
+                  }
+
+                  if (changed) map.invalidate()
+              }
+
+              private fun focusNearest() {
+                  val n = Game.nearest ?: return
+                  following = false
+                  val me = Game.location
+                  val chestPt = GeoPoint(n.lat, n.lon)
+                  if (me != null && Game.nearestDistance > 10) {
+                      val box = BoundingBox.fromGeoPoints(listOf(GeoPoint(me.latitude, me.longitude), chestPt))
+                      map.post { map.zoomToBoundingBox(box, true, dp(90)) }
+                  } else {
+                      map.controller.animateTo(chestPt)
+                  }
+                  chestMarkers[n.id]?.showInfoWindow()
+              }
+          }
+          COINWALK_EOF_6
+          mkdir -p 'app/src/main/res/drawable'
+          cat > 'app/src/main/res/drawable/ic_fg.xml' <<'COINWALK_EOF_7'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <!-- кромка монеты -->
+              <path
+                  android:fillColor="#B5780C"
+                  android:pathData="M25,58a29,29 0 1,0 58,0a29,29 0 1,0 -58,0z" />
+              <!-- лицо монеты -->
+              <path
+                  android:fillColor="#F5B81C"
+                  android:pathData="M25,54a29,29 0 1,0 58,0a29,29 0 1,0 -58,0z" />
+              <path
+                  android:fillColor="#FFD965"
+                  android:pathData="M30,54a24,24 0 1,0 48,0a24,24 0 1,0 -48,0z" />
+              <!-- отпечаток ступни -->
+              <path
+                  android:fillColor="#B37508"
+                  android:pathData="M47,50a8,10 0 1,0 16,0a8,10 0 1,0 -16,0z
+                                    M48,63a5,5 0 1,0 10,0a5,5 0 1,0 -10,0z
+                                    M59.4,38a2.6,2.6 0 1,0 5.2,0a2.6,2.6 0 1,0 -5.2,0z
+                                    M55.1,35.5a2.4,2.4 0 1,0 4.8,0a2.4,2.4 0 1,0 -4.8,0z
+                                    M50.8,35.5a2.2,2.2 0 1,0 4.4,0a2.2,2.2 0 1,0 -4.4,0z
+                                    M47,37a2,2 0 1,0 4,0a2,2 0 1,0 -4,0z
+                                    M43.7,40a1.8,1.8 0 1,0 3.6,0a1.8,1.8 0 1,0 -3.6,0z" />
+          </vector>
+          COINWALK_EOF_7
+          mkdir -p 'app/src/main/res/mipmap-anydpi-v26'
+          cat > 'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml' <<'COINWALK_EOF_8'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_bg" />
+              <foreground android:drawable="@drawable/ic_fg" />
+          </adaptive-icon>
+          COINWALK_EOF_8
+          mkdir -p 'app/src/main/res/mipmap-anydpi-v26'
+          cat > 'app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml' <<'COINWALK_EOF_9'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_bg" />
+              <foreground android:drawable="@drawable/ic_fg" />
+          </adaptive-icon>
+          COINWALK_EOF_9
+          mkdir -p 'app/src/main/res/values'
+          cat > 'app/src/main/res/values/colors.xml' <<'COINWALK_EOF_10'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_bg">#1B9E78</color>
+          </resources>
+          COINWALK_EOF_10
+          cat > 'build.gradle.kts' <<'COINWALK_EOF_11'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          COINWALK_EOF_11
+          cat > 'gradle.properties' <<'COINWALK_EOF_12'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          COINWALK_EOF_12
+          cat > 'settings.gradle.kts' <<'COINWALK_EOF_13'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "CoinWalk"
+          include(":app")
+          COINWALK_EOF_13
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build debug APK
+        working-directory: android
+        run: gradle assembleDebug --no-daemon
+
+      - name: Rename APK
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk CoinWalk.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: CoinWalk Android build ${{ github.run_number }}
+          files: CoinWalk.apk

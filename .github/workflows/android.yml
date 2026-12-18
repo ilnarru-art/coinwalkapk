@@ -378,6 +378,8 @@ jobs:
               const val METERS_PER_COIN_LOST = 100.0  // 100 м на транспорте = -1 монета
               const val COLLECT_RADIUS = 30.0         // метров
               private const val DRIVING_STALE_MS = 20_000L
+              /** Сбор сундуков и списание за поездку — только если точность не хуже этого (м) */
+              private const val COLLECT_MAX_ACCURACY = 50f
 
               var onChange: (() -> Unit)? = null
 
@@ -401,6 +403,12 @@ jobs:
               var chestStatus = "Жду геопозицию…"
                   private set
               var collectedCount = 0
+                  private set
+              var accuracy = 9999f
+                  private set
+              var savedLat = Double.NaN
+                  private set
+              var savedLon = Double.NaN
                   private set
               var banner: String? = null
                   private set
@@ -435,6 +443,8 @@ jobs:
                   val p = prefs()
                   coinsExact = Double.fromBits(p.getLong("coins", 0.0.toBits()))
                   totalSteps = p.getInt("steps", 0)
+                  savedLat = Double.fromBits(p.getLong("lat", Double.NaN.toBits()))
+                  savedLon = Double.fromBits(p.getLong("lon", Double.NaN.toBits()))
                   collected.addAll(p.getStringSet("collected", emptySet()) ?: emptySet())
                   collectedCount = collected.size
                   known.putAll(OSMChests.loadCache(app))
@@ -482,7 +492,18 @@ jobs:
                               lm.requestLocationUpdates(prov, 2000L, 5f, locationListener, Looper.getMainLooper())
                           }
                       }
-                      lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)?.let { handle(it) }
+                      val last = listOf(
+                          LocationManager.GPS_PROVIDER,
+                          LocationManager.NETWORK_PROVIDER,
+                          LocationManager.PASSIVE_PROVIDER
+                      ).mapNotNull {
+                          try {
+                              lm.getLastKnownLocation(it)
+                          } catch (e: Exception) {
+                              null
+                          }
+                      }.maxByOrNull { it.time }
+                      last?.let { handle(it) }
                   } catch (e: SecurityException) {
                       chestStatus = "Нет разрешения на геопозицию"
                   } catch (e: Exception) {
@@ -491,29 +512,36 @@ jobs:
               }
 
               private fun handle(loc: Location) {
-                  if (!loc.hasAccuracy() || loc.accuracy > 35f) return
+                  val acc = if (loc.hasAccuracy()) loc.accuracy else 9999f
+                  if (acc > 1000f) return
+                  accuracy = acc
                   val now = System.currentTimeMillis()
-                  val prev = lastLocation
-                  val speed = if (loc.hasSpeed()) loc.speed.toDouble() else 0.0
-                  val sinceStep = now - lastStepTime
 
-                  // Едем или идём: быстро — точно транспорт; средне и без шагов — тоже транспорт
-                  drivingFlag = if (hasStepSensor) {
-                      speed > 8.0 || (speed > 3.5 && sinceStep > 10_000)
-                  } else {
-                      speed > 5.0
-                  }
-                  lastLocTime = now
+                  // Движение и списание монет считаем только по достаточно точным fix-ам
+                  if (acc <= COLLECT_MAX_ACCURACY) {
+                      val prev = lastLocation
+                      val speed = if (loc.hasSpeed()) loc.speed.toDouble() else 0.0
+                      val sinceStep = now - lastStepTime
 
-                  // Списание монет за поездку
-                  if (drivingFlag && prev != null) {
-                      val d = loc.distanceTo(prev).toDouble()
-                      if (d > 0 && d < 2000) {
-                          coinsExact = max(0.0, coinsExact - d / METERS_PER_COIN_LOST)
+                      // Едем или идём: быстро — точно транспорт; средне и без шагов — тоже транспорт
+                      drivingFlag = if (hasStepSensor) {
+                          speed > 8.0 || (speed > 3.5 && sinceStep > 10_000)
+                      } else {
+                          speed > 5.0
                       }
+                      lastLocTime = now
+
+                      if (drivingFlag && prev != null) {
+                          val d = loc.distanceTo(prev).toDouble()
+                          if (d > 0 && d < 2000) {
+                              coinsExact = max(0.0, coinsExact - d / METERS_PER_COIN_LOST)
+                          }
+                      }
+                      lastLocation = loc
                   }
-                  lastLocation = loc
                   location = loc
+                  savedLat = loc.latitude
+                  savedLon = loc.longitude
 
                   requestChestsIfNeeded(loc)
                   collectAndRefresh(loc)
@@ -617,7 +645,7 @@ jobs:
                   location?.let { collectAndRefresh(it) }
               }
 
-              private fun collectAndRefresh(loc: Location) {
+              private fun collectAndRefresh(loc: Location, canCollect: Boolean = accuracy <= COLLECT_MAX_ACCURACY) {
                   val visible = ArrayList<Pair<Chest, Double>>()
                   val res = FloatArray(1)
                   val now = System.currentTimeMillis()
@@ -626,7 +654,7 @@ jobs:
                       if (abs(ch.lat - loc.latitude) > 0.2) continue
                       Location.distanceBetween(loc.latitude, loc.longitude, ch.lat, ch.lon, res)
                       val d = res[0].toDouble()
-                      if (d <= COLLECT_RADIUS) {
+                      if (d <= COLLECT_RADIUS && canCollect) {
                           collected.add(ch.id)
                           coinsExact += ch.coins
                           banner = "🧰 ${ch.title}: +${ch.coins} монет"
@@ -680,6 +708,8 @@ jobs:
                   prefs().edit()
                       .putLong("coins", coinsExact.toBits())
                       .putInt("steps", totalSteps)
+                      .putLong("lat", savedLat.toBits())
+                      .putLong("lon", savedLon.toBits())
                       .putStringSet("collected", HashSet(collected))
                       .apply()
               }
@@ -830,6 +860,12 @@ jobs:
 
                   Game.init(applicationContext)
                   buildUi()
+                  // до первого fix-а показываем последнее известное место, а не океан
+                  meMarker.isEnabled = false
+                  if (!Game.savedLat.isNaN()) {
+                      map.controller.setZoom(16.0)
+                      map.controller.setCenter(GeoPoint(Game.savedLat, Game.savedLon))
+                  }
                   ensurePermissions()
               }
 
@@ -1079,11 +1115,15 @@ jobs:
                   val n = g.nearest
                   if (n != null) {
                       nearestText.text = "📍 ${n.title} · ${n.coins} монет\n" +
-                          "${formatDistance(g.nearestDistance)} ${g.nearestDirection}"
+                          "${formatDistance(g.nearestDistance)} ${g.nearestDirection}" +
+                          (if (g.accuracy < 1000f) "  · точность ±${g.accuracy.toInt()} м" else "")
                       showButton.visibility = View.VISIBLE
                   } else {
                       nearestText.text = if (permissionDenied) {
                           "Нужно разрешение на геопозицию. Включи его в настройках приложения."
+                      } else if (g.location == null) {
+                          "Жду геопозицию… Включи геолокацию в режиме «Высокая точность» " +
+                              "(с Wi-Fi) и подойди ближе к окну."
                       } else g.chestStatusText
                       showButton.visibility = View.GONE
                   }
@@ -1107,6 +1147,7 @@ jobs:
                   if (loc != null && loc.time != shownLocTime) {
                       shownLocTime = loc.time
                       val pt = GeoPoint(loc.latitude, loc.longitude)
+                      meMarker.isEnabled = true
                       meMarker.position = pt
                       circle.points = Polygon.pointsAsCircle(pt, Game.COLLECT_RADIUS)
                       if (!didCenter) {

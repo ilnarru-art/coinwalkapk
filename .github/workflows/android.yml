@@ -42,7 +42,7 @@ jobs:
               compileSdk = 34
 
               defaultConfig {
-                  applicationId = "com.example.coinwalk"
+                  applicationId = "ru.coinwalk.game"
                   minSdk = 26
                   targetSdk = 34
                   versionCode = 1
@@ -145,7 +145,7 @@ jobs:
                   "https://overpass.private.coffee/api/interpreter"
               )
 
-              const val USER_AGENT = "CoinWalk/1.0 (+https://github.com/ilnarru-art/123)"
+              const val USER_AGENT = "CoinWalkAndroid/1.1 (+https://github.com/ilnarru-art/123)"
 
               @Volatile
               var lastError = ""
@@ -723,7 +723,7 @@ jobs:
           import android.widget.LinearLayout
           import android.widget.TextView
           import org.osmdroid.config.Configuration
-          import org.osmdroid.tileprovider.tilesource.TileSourceFactory
+          import org.osmdroid.tileprovider.tilesource.XYTileSource
           import org.osmdroid.util.BoundingBox
           import org.osmdroid.util.GeoPoint
           import org.osmdroid.views.CustomZoomButtonsController
@@ -772,7 +772,10 @@ jobs:
                   val cfg = Configuration.getInstance()
                   cfg.load(applicationContext, getSharedPreferences("osm", MODE_PRIVATE))
                   cfg.userAgentValue = OSMChests.USER_AGENT
-                  val base = File(cacheDir, "osmdroid")
+                  // Дублируем заголовок явно: гарантирует, что OSM увидит наш User-Agent, а не имя пакета
+                  cfg.additionalHttpRequestProperties["User-Agent"] = OSMChests.USER_AGENT
+                  // Новая папка кэша: старые заблокированные (403) тайлы не подхватятся
+                  val base = File(cacheDir, "osmdroid_v2")
                   cfg.osmdroidBasePath = base
                   cfg.osmdroidTileCache = File(base, "tiles")
 
@@ -842,7 +845,10 @@ jobs:
 
                   // карта
                   map = MapView(this).apply {
-                      setTileSource(TileSourceFactory.MAPNIK)
+                      // Один адрес без поддоменов a/b/c — так просит политика OSM
+                      setTileSource(
+                          XYTileSource("CoinWalkOSM", 0, 19, 256, ".png", arrayOf("https://tile.openstreetmap.org/"))
+                      )
                       setMultiTouchControls(true)
                       zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
                       controller.setZoom(16.0)
